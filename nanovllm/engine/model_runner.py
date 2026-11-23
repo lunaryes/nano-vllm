@@ -30,6 +30,13 @@ class ModelRunner:
         torch.set_default_device("cuda")
         self.model = Qwen3ForCausalLM(hf_config)
         load_model(self.model, config.model)
+        # 计算key的scale
+        D = self.model.model.layers[0].self_attn.head_dim
+        for layer in self.model.model.layers:
+            gamma = layer.self_attn.k_norm.weight.float().abs()
+            scale_key = D ** 0.5 * torch.maximum(gamma, gamma.roll(-D // 2)) / 448.0
+            layer.self_attn.register_buffer("scale_key", scale_key.contiguous(), persistent=False)
+
         self.sampler = Sampler()
         self.warmup_model()
         self.allocate_kv_cache()
@@ -109,15 +116,19 @@ class ModelRunner:
         current = torch.cuda.memory_stats()["allocated_bytes.all.current"]
         num_kv_heads = hf_config.num_key_value_heads // self.world_size
         head_dim = getattr(hf_config, "head_dim", hf_config.hidden_size // hf_config.num_attention_heads)
-        block_bytes = 2 * hf_config.num_hidden_layers * self.block_size * num_kv_heads * head_dim * hf_config.dtype.itemsize
+        block_bytes = 2 * hf_config.num_hidden_layers * self.block_size * num_kv_heads * head_dim * 1 # 量化为fp8
+        block_bytes += hf_config.num_hidden_layers * self.block_size * num_kv_heads* 4 # V的scale进行存储
         config.num_kvcache_blocks = int(total * config.gpu_memory_utilization - used - peak + current) // block_bytes
         assert config.num_kvcache_blocks > 0
-        self.kv_cache = torch.empty(2, hf_config.num_hidden_layers, config.num_kvcache_blocks, self.block_size, num_kv_heads, head_dim)
+        self.kv_cache = torch.empty(2, hf_config.num_hidden_layers, config.num_kvcache_blocks, self.block_size, num_kv_heads, head_dim,dtype=torch.float8_e4m3fn)
+        # V的scale进行存储
+        self.v_scale = torch.empty(hf_config.num_hidden_layers,config.num_kvcache_blocks, self.block_size, num_kv_heads, dtype=torch.float32)
         layer_id = 0
         for module in self.model.modules():
             if hasattr(module, "k_cache") and hasattr(module, "v_cache"):
                 module.k_cache = self.kv_cache[0, layer_id]
                 module.v_cache = self.kv_cache[1, layer_id]
+                module.v_scale = self.v_scale[layer_id]
                 layer_id += 1
 
     def prepare_block_tables(self, seqs: list[Sequence]):
