@@ -10,6 +10,7 @@ from nanovllm.models.qwen3 import Qwen3ForCausalLM
 from nanovllm.layers.sampler import Sampler
 from nanovllm.utils.context import set_context, get_context, reset_context
 from nanovllm.utils.loader import load_model
+from nanovllm.utils.attention_partition import plan_mixed_attention
 
 
 class ModelRunner:
@@ -33,9 +34,11 @@ class ModelRunner:
         # 计算key的scale
         D = self.model.model.layers[0].self_attn.head_dim
         for layer in self.model.model.layers:
+            if not hasattr(layer.self_attn, "k_norm"):
+                raise ValueError("Static FP8 K scaling requires Qwen3 K RMSNorm")
             gamma = layer.self_attn.k_norm.weight.float().abs()
             scale_key = D ** 0.5 * torch.maximum(gamma, gamma.roll(-D // 2)) / 448.0
-            layer.self_attn.register_buffer("scale_key", scale_key.contiguous(), persistent=False)
+            layer.self_attn.attn.k_scale.copy_(scale_key.clamp_min(1.e-8))
 
         self.sampler = Sampler()
         self.warmup_model()
@@ -149,19 +152,27 @@ class ModelRunner:
         need_logits = [] # 是否需要进行logits计算，只有predill序列到达最后一个token和decode阶段需要。
         num_decode = 0
         context_lens=[]
+        query_lengths, key_lengths, decode_flags = [], [], []
         for seq in seqs:
             start = seq.num_cached_tokens
             seqlen_q = seq.num_scheduled_tokens
             end = start + seqlen_q
             seqlen_k = end
-            input_ids.extend(seq[start:end])
+            # Use lengths rather than is_prefill: worker Sequence serialization
+            # does not carry that flag or decode token_ids.
+            is_decode = (seqlen_q == 1 and start == seq.num_tokens - 1
+                         and start >= seq.num_prompt_tokens)
+            query_lengths.append(seqlen_q)
+            key_lengths.append(seqlen_k)
+            decode_flags.append(is_decode)
+            input_ids.extend([seq.last_token] if is_decode else seq[start:end])
             positions.extend(range(start, end))
             cu_seqlens_q.append(cu_seqlens_q[-1] + seqlen_q)
             cu_seqlens_k.append(cu_seqlens_k[-1] + seqlen_k)
             max_seqlen_q = max(seqlen_q, max_seqlen_q)
             max_seqlen_k = max(seqlen_k, max_seqlen_k)
             need_logits.append(seq.num_scheduled_tokens + seq.num_cached_tokens == seq.num_tokens)
-            if(seq.num_cached_tokens >= seq.num_tokens - 1):
+            if is_decode:
                 num_decode+=1
             context_lens.append(len(seq))
             if not seq.block_table:    # warmup
@@ -179,6 +190,14 @@ class ModelRunner:
                 slot_mapping.extend(range(slot_start, slot_end))
         if cu_seqlens_k[-1] > cu_seqlens_q[-1]:    # prefix cache
             block_tables = self.prepare_block_tables(seqs)
+        mixed_attention = None
+        if num_decode:
+            mixed_attention = plan_mixed_attention(query_lengths, key_lengths, decode_flags)
+            for name in ("decode_tokens", "decode_seqs", "prefill_tokens", "prefill_seqs", "cu_q", "cu_k"):
+                dtype = torch.int32 if name.startswith("cu_") else torch.int64
+                mixed_attention[name] = torch.tensor(
+                    mixed_attention[name], dtype=dtype, pin_memory=True).cuda(non_blocking=True)
+        total_seqlen_k = cu_seqlens_k[-1]
         input_ids = torch.tensor(input_ids, dtype=torch.int64, pin_memory=True).cuda(non_blocking=True)
         positions = torch.tensor(positions, dtype=torch.int64, pin_memory=True).cuda(non_blocking=True)
         cu_seqlens_q = torch.tensor(cu_seqlens_q, dtype=torch.int32, pin_memory=True).cuda(non_blocking=True)
@@ -186,7 +205,7 @@ class ModelRunner:
         slot_mapping = torch.tensor(slot_mapping, dtype=torch.int32, pin_memory=True).cuda(non_blocking=True)
         need_logits_tensor = torch.tensor(need_logits, dtype=torch.bool, pin_memory=True).cuda(non_blocking=True)
         context_lens = torch.tensor(context_lens, dtype=torch.int32, pin_memory=True).cuda(non_blocking=True)
-        set_context(True,num_decode, cu_seqlens_q, cu_seqlens_k, max_seqlen_q, max_seqlen_k, slot_mapping,context_lens, block_tables, need_logits_tensor)
+        set_context(True,num_decode, cu_seqlens_q, cu_seqlens_k, max_seqlen_q, max_seqlen_k, slot_mapping,context_lens, block_tables, need_logits_tensor, total_seqlen_k=total_seqlen_k, mixed_attention=mixed_attention)
         return input_ids, positions,need_logits
     
     def prepare_decode(self, seqs: list[Sequence]):
@@ -228,6 +247,7 @@ class ModelRunner:
             graph_vars["slot_mapping"][:bs] = context.slot_mapping
             graph_vars["context_lens"].zero_()
             graph_vars["context_lens"][:bs] = context.context_lens
+            graph_vars["block_tables"].fill_(-1)
             graph_vars["block_tables"][:bs, :context.block_tables.size(1)] = context.block_tables
             graph.replay()
             return self.model.compute_logits(graph_vars["outputs"][:bs])
@@ -248,11 +268,11 @@ class ModelRunner:
         max_num_blocks = (config.max_model_len + self.block_size - 1) // self.block_size
         input_ids = torch.zeros(max_bs, dtype=torch.int64)
         positions = torch.zeros(max_bs, dtype=torch.int64)
-        slot_mapping = torch.zeros(max_bs, dtype=torch.int32)
+        slot_mapping = torch.full((max_bs,), -1, dtype=torch.int32)
         context_lens = torch.zeros(max_bs, dtype=torch.int32)
         block_tables = torch.zeros(max_bs, max_num_blocks, dtype=torch.int32)
         outputs = torch.zeros(max_bs, hf_config.hidden_size)
-        self.graph_bs = [1, 2, 4, 8] + list(range(16, max_bs + 1, 16))
+        self.graph_bs = sorted({bs for bs in [1, 2, 4, 8] + list(range(16, max_bs + 1, 16)) + [max_bs] if bs <= max_bs})
         self.graphs = {}
         self.graph_pool = None
 

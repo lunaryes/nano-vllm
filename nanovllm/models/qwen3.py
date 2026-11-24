@@ -83,8 +83,6 @@ class Qwen3Attention(nn.Module):
             q = self.q_norm(q)
             k = self.k_norm(k)
         q, k = self.rotary_emb(positions, q, k)
-        q = q.float().mul(self.scale_key).to(q.dtype)
-        k = k.float().div(self.scale_key).to(torch.float8_e4m3fn).to(k.dtype)
         o = self.attn(q, k, v)
         output = self.o_proj(o.flatten(1, -1))
         return output
