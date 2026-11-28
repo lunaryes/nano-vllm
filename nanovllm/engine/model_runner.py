@@ -36,6 +36,7 @@ class ModelRunner:
         for layer in self.model.model.layers:
             if not hasattr(layer.self_attn, "k_norm"):
                 raise ValueError("Static FP8 K scaling requires Qwen3 K RMSNorm")
+            layer.self_attn.attn.decode_backend = config.fp8_decode_backend
             gamma = layer.self_attn.k_norm.weight.float().abs()
             scale_key = D ** 0.5 * torch.maximum(gamma, gamma.roll(-D // 2)) / 448.0
             layer.self_attn.attn.k_scale.copy_(scale_key.clamp_min(1.e-8))

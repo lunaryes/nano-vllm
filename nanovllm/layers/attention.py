@@ -19,18 +19,23 @@ class Attention(nn.Module):
         self.num_heads = num_heads
         self.head_dim = head_dim
         self.scale = scale
+        self.decode_backend = "triton"
         self.num_kv_heads = num_kv_heads
         self.k_cache = self.v_cache = self.v_scale = torch.tensor([])
         self.register_buffer('k_scale', torch.ones(head_dim, dtype=torch.float32), persistent=False)
 
     def forward(self, q: torch.Tensor, k: torch.Tensor, v: torch.Tensor):
+        decode = paged_decode
+        if self.decode_backend == "flash":
+            from nanovllm.layers.flash_fp8 import flash_paged_decode
+            decode = flash_paged_decode
         context = get_context()
         cached = self.k_cache.numel() > 0
         if cached:
             store_kvcache(k, v, self.k_cache, self.v_cache, self.v_scale,
                           self.k_scale, context.slot_mapping)
         if not context.is_prefill:
-            return paged_decode(q, self.k_cache, self.v_cache, self.v_scale,
+            return decode(q, self.k_cache, self.v_cache, self.v_scale,
                                 self.k_scale, context.block_tables,
                                 context.context_lens, self.scale)
 
@@ -38,7 +43,7 @@ class Attention(nn.Module):
             part = context.mixed_attention
             dt, ds = part["decode_tokens"], part["decode_seqs"]
             out = torch.empty_like(q)
-            decoded = paged_decode(
+            decoded = decode(
                 q.index_select(0, dt), self.k_cache, self.v_cache, self.v_scale,
                 self.k_scale, context.block_tables.index_select(0, ds),
                 context.context_lens.index_select(0, ds), self.scale)
