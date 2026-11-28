@@ -59,8 +59,8 @@ def _decode(Q, KC, VC, VS, KS, Tables, Lengths, O,
             slot = page * PAGE + t % PAGE
             off = (slot[:, None] * H + head) * D + d[None, :]
             mask = (t[:, None] < length) & (d[None, :] < D)
-            k = tl.load(KC + off, mask, 0).to(tl.float32)
-            v = tl.load(VC + off, mask, 0).to(tl.float32)
+            k = tl.load(KC + off, mask, 0.0).to(tl.float32)
+            v = tl.load(VC + off, mask, 0.0).to(tl.float32)
             vs = tl.load(VS + slot * H + head, t < length, 0)
             s0 = tl.where(t < length, tl.sum(k * q0[None, :], 1) * SCALE, -float('inf'))
             s1 = tl.where(t < length, tl.sum(k * q1[None, :], 1) * SCALE, -float('inf'))
@@ -107,8 +107,8 @@ def _gather(KC, VC, VS, KS, Tables, CU, K, V, TS: tl.constexpr,
     mask = valid[:, None] & (d[None, :] < D)
     ks = tl.load(KS + d, d < D, 1)
     vs = tl.load(VS + slot * H + head, valid, 0)
-    k = tl.load(KC + src, mask, 0).to(tl.float32) * ks[None, :]
-    v = tl.load(VC + src, mask, 0).to(tl.float32) * vs[:, None]
+    k = tl.load(KC + src, mask, 0.0).to(tl.float32) * ks[None, :]
+    v = tl.load(VC + src, mask, 0.0).to(tl.float32) * vs[:, None]
     dst = ((begin + t[:, None]) * H + head) * D + d[None, :]
     tl.store(K + dst, k, mask)
     tl.store(V + dst, v, mask)
