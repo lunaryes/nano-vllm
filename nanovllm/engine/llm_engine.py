@@ -47,7 +47,10 @@ class LLMEngine:
         self.scheduler.add(seq)
 
     def step(self):
+        """Execute and return one decode or prefill phase, never a mixed forward."""
         seqs = self.scheduler.schedule()
+        if not seqs:
+            return [], 0, 0
         is_uniform = all(seq.is_prefill==0 for seq in seqs)
         num_tokens_prefill = sum(seq.num_scheduled_tokens for seq in seqs if seq.is_prefill)
         num_tokens_decode = sum(seq.num_scheduled_tokens for seq in seqs if not seq.is_prefill)
@@ -74,7 +77,7 @@ class LLMEngine:
         total_throughput = 0.
         while not self.is_finished():
             t = perf_counter()
-            output, num_tokens_prefill, num_tokens_decode = self.step() # TODO
+            output, num_tokens_prefill, num_tokens_decode = self.step()
             dt= perf_counter() - t
             total_throughput = (num_tokens_prefill + num_tokens_decode) / dt
             pbar.set_postfix({

@@ -150,8 +150,8 @@ class ModelRunner:
             max_seqlen_q = max(seqlen_q, max_seqlen_q)
             max_seqlen_k = max(seqlen_k, max_seqlen_k)
             need_logits.append(seq.num_scheduled_tokens + seq.num_cached_tokens == seq.num_tokens)
-            if(seq.num_cached_tokens >= seq.num_tokens - 1):
-                num_decode+=1
+            # Even a one-token prefill tail stays on the prefill path. Decode
+            # requests are executed in a separate forward by the scheduler.
             context_lens.append(len(seq))
             if not seq.block_table:    # warmup
                 continue
@@ -204,7 +204,7 @@ class ModelRunner:
 
     @torch.inference_mode()
     def run_model(self, input_ids: torch.Tensor, positions: torch.Tensor, is_uniform: bool):
-        if not is_uniform or self.enforce_eager or input_ids.size(0) > 512:
+        if not is_uniform or self.enforce_eager or input_ids.size(0) > self.graph_bs[-1]:
             return self.model.compute_logits(self.model(input_ids, positions))
         else:
             bs = input_ids.size(0)
@@ -241,7 +241,8 @@ class ModelRunner:
         context_lens = torch.zeros(max_bs, dtype=torch.int32)
         block_tables = torch.zeros(max_bs, max_num_blocks, dtype=torch.int32)
         outputs = torch.zeros(max_bs, hf_config.hidden_size)
-        self.graph_bs = [1, 2, 4, 8] + list(range(16, max_bs + 1, 16))
+        self.graph_bs = sorted({bs for bs in [1, 2, 4, 8] + list(range(16, max_bs + 1, 16))
+                                if bs <= max_bs} | {max_bs})
         self.graphs = {}
         self.graph_pool = None
 
