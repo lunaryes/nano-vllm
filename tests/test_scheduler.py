@@ -76,14 +76,16 @@ def test_decode_precedes_earlier_chunked_prefill(api):
     sched = api.scheduler(tokens=3)
     prefill = api.running(sched, api.seq(list(range(8))))
     decode = api.running(sched, api.seq([10, 11]), cached=1, decode=True)
-    batch = sched.schedule()
+    phases = sched.schedule()
+    batch = next(phases)
     assert batch == [decode]
     api.finish(sched, batch)
-    batch = sched.schedule()
+    batch = next(phases)
     assert batch == [prefill]
     assert prefill.num_scheduled_tokens == 2
     api.finish(sched, batch)
-    assert sched.schedule() == [decode]
+    assert list(phases) == []
+    assert next(sched.schedule()) == [decode]
 
 
 def test_sequence_budget_is_shared_between_phases(api):
@@ -92,8 +94,9 @@ def test_sequence_budget_is_shared_between_phases(api):
     first, second = api.seq([3, 4]), api.seq([5, 6])
     sched.add(first)
     sched.add(second)
-    api.finish(sched, sched.schedule())
-    assert sched.schedule() == [first]
+    phases = sched.schedule()
+    api.finish(sched, next(phases))
+    assert next(phases) == [first]
     assert list(sched.waiting) == [second]
 
 
@@ -103,8 +106,10 @@ def test_exhausted_budget_skips_empty_prefill_phase(api):
     prefill = api.seq([3, 4])
     sched.add(prefill)
     for _ in range(3):
-        assert (batch := sched.schedule()) == [decode]
+        phases = sched.schedule()
+        assert (batch := next(phases)) == [decode]
         api.finish(sched, batch)
+        assert list(phases) == []
         assert list(sched.waiting) == [prefill]
 
 
@@ -112,13 +117,16 @@ def test_one_token_prefill_tail_stays_prefill(api):
     sched = api.scheduler(tokens=4)
     seq = api.seq([1, 2, 3, 4, 5])
     sched.add(seq)
-    api.finish(sched, sched.schedule())
+    for batch in sched.schedule():
+        api.finish(sched, batch)
     assert seq.is_prefill and seq.num_cached_tokens == 4
-    batch = sched.schedule()
+    phases = sched.schedule()
+    batch = next(phases)
     assert batch == [seq] and seq.is_prefill and seq.num_scheduled_tokens == 1
     api.finish(sched, batch)
     assert not seq.is_prefill
-    batch = sched.schedule()
+    assert list(phases) == []
+    batch = next(sched.schedule())
     assert batch == [seq] and not seq.is_prefill
 
 
@@ -131,7 +139,7 @@ def test_preempt_prefill_before_earlier_decode_without_evicting_selected(api):
     for seq in [first, second]:
         seq.append_token(12)
         seq.num_cached_tokens = 4
-    batch = sched.schedule()
+    batch = next(sched.schedule())
     assert batch == [first]
     assert first.status == api.status.RUNNING
     assert second.status == prefill.status == api.status.WAITING
@@ -146,19 +154,20 @@ def test_decode_self_preemption_reports_impossible_capacity(api):
     seq.append_token(5)
     seq.num_cached_tokens = 4
     with pytest.raises(RuntimeError, match="KV cache"):
-        sched.schedule()
+        next(sched.schedule())
     assert list(sched.waiting) == [seq]
     assert not seq.block_table and seq.is_prefill
 
 
 def test_decode_completion_frees_cache_before_prefill_admission(api):
     sched = api.scheduler(blocks=1)
-    decode = api.running(sched, api.seq([1], max_tokens=1), cached=0, decode=True)
+    decode = api.running(sched, api.seq([1, 2], max_tokens=1), cached=1, decode=True)
     prefill = api.seq([3, 4])
     sched.add(prefill)
-    api.finish(sched, sched.schedule())
+    phases = sched.schedule()
+    api.finish(sched, next(phases))
     assert decode.is_finished
-    assert sched.schedule() == [prefill]
+    assert next(phases) == [prefill]
     assert prefill.block_table
 
 
@@ -166,23 +175,28 @@ def test_prefix_cache_reuse_after_phase_completion(api):
     sched = api.scheduler()
     seq = api.seq([1, 2, 3, 4, 5], max_tokens=1)
     sched.add(seq)
-    api.finish(sched, sched.schedule())
+    for batch in sched.schedule():
+        api.finish(sched, batch)
     assert seq.is_finished
     reused = api.seq([1, 2, 3, 4, 6])
     sched.add(reused)
-    assert sched.schedule() == [reused]
+    assert next(sched.schedule()) == [reused]
     assert reused.num_cached_tokens == 4
     assert reused.num_scheduled_tokens == 1 and reused.is_prefill
 
 
-def test_step_returns_decode_without_executing_prefill(api):
-    sched = api.scheduler()
-    decode = api.running(sched, api.seq([1], max_tokens=1), cached=0, decode=True)
-    prefill = api.seq([2, 3, 4])
+def test_step_runs_decode_then_prefill_and_returns_both(api):
+    sched = api.scheduler(blocks=1)
+    decode = api.running(sched, api.seq([1, 2], max_tokens=1), cached=1, decode=True)
+    prefill = api.seq([2, 3, 4], max_tokens=1)
     sched.add(prefill)
     calls = []
 
     def call(method, batch, uniform):
+        if not uniform:
+            # The only KV block was held by decode before postprocessing.
+            assert decode.is_finished
+            assert not decode.block_table and prefill.block_table
         calls.append((method, list(batch), uniform))
         needs = [seq.num_cached_tokens + seq.num_scheduled_tokens == len(seq) for seq in batch]
         return [42] * sum(needs), needs
@@ -190,11 +204,75 @@ def test_step_returns_decode_without_executing_prefill(api):
     engine = SimpleNamespace(scheduler=sched, model_runner=SimpleNamespace(call=call))
     step = load_method("nanovllm/engine/llm_engine.py", "LLMEngine", "step")
     outputs, p, d = step(engine)
-    assert outputs == [(decode.seq_id, [42])] and (p, d) == (0, 1)
-    assert calls == [("run", [decode], True)]
-    assert prefill.status == api.status.WAITING
-    assert step(engine)[1:] == (3, 0)
-    assert calls[-1] == ("run", [prefill], False)
+    assert outputs == [(decode.seq_id, [42]), (prefill.seq_id, [42])]
+    assert (p, d) == (3, 1)
+    assert calls == [("run", [decode], True), ("run", [prefill], False)]
+    assert sched.is_finished()
+
+
+@pytest.mark.parametrize("tokens,seqs", [(1, 8), (8, 1)])
+def test_step_exhausted_budget_returns_after_one_decode(api, tokens, seqs):
+    sched = api.scheduler(tokens=tokens, seqs=seqs)
+    decode = api.running(sched, api.seq([1, 2]), cached=1, decode=True)
+    prefill = api.seq([3, 4, 5])
+    sched.add(prefill)
+    calls = []
+
+    def call(method, batch, uniform):
+        assert batch == [decode] and uniform
+        calls.append(method)
+        return [42], [True]
+
+    engine = SimpleNamespace(scheduler=sched, model_runner=SimpleNamespace(call=call))
+    step = load_method("nanovllm/engine/llm_engine.py", "LLMEngine", "step")
+    for i in range(3):
+        assert step(engine) == ([], 0, 1)
+        assert len(calls) == i + 1
+        assert decode.num_completion_tokens == i + 1
+        assert list(sched.waiting) == [prefill]
+
+
+def test_step_prefill_only_does_not_decode_again_in_same_round(api):
+    sched = api.scheduler()
+    seq = api.seq([1, 2, 3], max_tokens=2)
+    sched.add(seq)
+    calls = []
+
+    def call(method, batch, uniform):
+        calls.append(uniform)
+        return [42], [True]
+
+    engine = SimpleNamespace(scheduler=sched, model_runner=SimpleNamespace(call=call))
+    step = load_method("nanovllm/engine/llm_engine.py", "LLMEngine", "step")
+    assert step(engine) == ([], 3, 0)
+    assert seq.num_completion_tokens == 1 and not seq.is_prefill
+    assert calls == [False]
+    assert step(engine) == ([(seq.seq_id, [42, 42])], 0, 1)
+    assert calls == [False, True]
+
+
+def test_step_chunked_prefill_uses_remaining_budget_each_round(api):
+    sched = api.scheduler(tokens=3)
+    decode = api.running(sched, api.seq([1, 2]), cached=1, decode=True)
+    prefill = api.seq([3, 4, 5, 6, 7], max_tokens=2)
+    sched.add(prefill)
+    calls = []
+
+    def call(method, batch, uniform):
+        calls.append((list(batch), uniform))
+        needs = [seq.num_cached_tokens + seq.num_scheduled_tokens == len(seq) for seq in batch]
+        return [42] * sum(needs), needs
+
+    engine = SimpleNamespace(scheduler=sched, model_runner=SimpleNamespace(call=call))
+    step = load_method("nanovllm/engine/llm_engine.py", "LLMEngine", "step")
+    for cached in (2, 4):
+        assert step(engine) == ([], 2, 1)
+        assert prefill.num_cached_tokens == cached and prefill.num_completion_tokens == 0
+    assert step(engine) == ([], 1, 1)
+    assert prefill.num_completion_tokens == 1
+    assert calls == [([decode], True), ([prefill], False)] * 3
+    assert step(engine) == ([(prefill.seq_id, [42, 42])], 0, 2)
+    assert calls[-1] == ([decode, prefill], True)
 
 
 def test_idle_step_does_not_invoke_model(api):
@@ -213,7 +291,7 @@ def test_blocked_waiting_request_has_clear_error(api):
     sched = api.scheduler(blocks=1)
     sched.add(api.seq(list(range(9))))
     with pytest.raises(RuntimeError, match="KV cache"):
-        sched.schedule()
+        next(sched.schedule())
 
 
 def test_prepare_prefill_does_not_misclassify_one_token_tail(api):
@@ -317,14 +395,23 @@ def test_mixed_workload_completes_under_cache_pressure(api, seed):
     for _ in range(1000):
         if sched.is_finished():
             break
-        batch = sched.schedule()
-        assert batch
-        assert len({seq.is_prefill for seq in batch}) == 1
-        assert 0 < sum(seq.num_scheduled_tokens for seq in batch) <= 5
-        assert len(batch) <= 3
-        saw_prefill |= batch[0].is_prefill
-        saw_decode |= not batch[0].is_prefill
-        api.finish(sched, batch)
+        round_tokens = round_seqs = 0
+        seen = set()
+        phase_types = []
+        for batch in sched.schedule():
+            assert batch
+            assert len({seq.is_prefill for seq in batch}) == 1
+            phase_types.append(batch[0].is_prefill)
+            round_tokens += sum(seq.num_scheduled_tokens for seq in batch)
+            round_seqs += len(batch)
+            assert not seen.intersection(seq.seq_id for seq in batch)
+            seen.update(seq.seq_id for seq in batch)
+            saw_prefill |= batch[0].is_prefill
+            saw_decode |= not batch[0].is_prefill
+            api.finish(sched, batch)
+        assert phase_types in ([False], [True], [False, True])
+        assert 0 < round_tokens <= 5
+        assert 0 < round_seqs <= 3
         manager = sched.block_manager
         references = [block for seq in sched.running for block in seq.block_table]
         for block in manager.blocks:

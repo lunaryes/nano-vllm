@@ -1,4 +1,5 @@
 from collections import deque
+from collections.abc import Iterator
 
 from nanovllm.config import Config
 from nanovllm.engine.sequence import Sequence, SequenceStatus
@@ -15,7 +16,6 @@ class Scheduler:
         self.block_manager = BlockManager(config.num_kvcache_blocks, config.kvcache_block_size)
         self.waiting: deque[Sequence] = deque()
         self.running: deque[Sequence] = deque()
-        self._prefill_budget: tuple[int, int] | None = None
         if self.max_num_batched_tokens <= 0 or self.max_num_seqs <= 0:
             raise ValueError("Token and sequence budgets must be positive")
 
@@ -25,32 +25,26 @@ class Scheduler:
     def add(self, seq: Sequence):
         self.waiting.append(seq)
 
-    def schedule(self) -> list[Sequence]:
-        """Return one homogeneous forward, with a return boundary after decode.
+    def schedule(self) -> Iterator[list[Sequence]]:
+        """Yield decode then prefill forwards for one scheduling round.
 
-        A scheduling round consists of decode followed by prefill using the
-        remaining token and sequence budgets. Call postprocess before scheduling
-        again so prefill can reuse blocks released by completed decodes.
+        Execute and postprocess each batch before advancing the iterator so
+        prefill can reuse blocks released by completed decodes. Both phases
+        share the round's token and sequence budgets; no budget crosses steps.
         """
-        if self._prefill_budget is not None:
-            token_budget, seq_budget = self._prefill_budget
-            self._prefill_budget = None
-            seqs = self._schedule_prefill(token_budget, seq_budget)
-            if seqs:
-                return seqs
+        decode_seqs = self._schedule_decode()
+        num_decode = len(decode_seqs)
+        if decode_seqs:
+            yield decode_seqs
 
-        seqs = self._schedule_decode()
-        if seqs:
-            self._prefill_budget = (
-                self.max_num_batched_tokens - len(seqs),
-                self.max_num_seqs - len(seqs),
-            )
-            return seqs
-
-        seqs = self._schedule_prefill(self.max_num_batched_tokens, self.max_num_seqs)
-        if not seqs and not self.is_finished():
+        prefill_seqs = self._schedule_prefill(
+            self.max_num_batched_tokens - num_decode,
+            self.max_num_seqs - num_decode,
+        )
+        if prefill_seqs:
+            yield prefill_seqs
+        if not decode_seqs and not prefill_seqs and not self.is_finished():
             raise RuntimeError("No request can fit in the KV cache")
-        return seqs
 
     def _schedule_decode(self) -> list[Sequence]:
         scheduled_seqs = []

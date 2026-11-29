@@ -47,17 +47,20 @@ class LLMEngine:
         self.scheduler.add(seq)
 
     def step(self):
-        """Execute and return one decode or prefill phase, never a mixed forward."""
-        seqs = self.scheduler.schedule()
-        if not seqs:
-            return [], 0, 0
-        is_uniform = all(seq.is_prefill==0 for seq in seqs)
-        num_tokens_prefill = sum(seq.num_scheduled_tokens for seq in seqs if seq.is_prefill)
-        num_tokens_decode = sum(seq.num_scheduled_tokens for seq in seqs if not seq.is_prefill)
-        token_ids,need_logits = self.model_runner.call("run", seqs, is_uniform)
-        self.scheduler.postprocess(seqs, token_ids, need_logits)
-        outputs = [(seq.seq_id, seq.completion_token_ids) for seq in seqs if seq.is_finished]
-        return outputs, num_tokens_prefill,num_tokens_decode
+        """Run decode (Graph when eligible), then prefill (eager), and return both."""
+        outputs = []
+        num_tokens_prefill = num_tokens_decode = 0
+        for seqs in self.scheduler.schedule():
+            is_uniform = not seqs[0].is_prefill
+            num_tokens = sum(seq.num_scheduled_tokens for seq in seqs)
+            if is_uniform:
+                num_tokens_decode += num_tokens
+            else:
+                num_tokens_prefill += num_tokens
+            token_ids, need_logits = self.model_runner.call("run", seqs, is_uniform)
+            self.scheduler.postprocess(seqs, token_ids, need_logits)
+            outputs.extend((seq.seq_id, seq.completion_token_ids) for seq in seqs if seq.is_finished)
+        return outputs, num_tokens_prefill, num_tokens_decode
 
     def is_finished(self):
         return self.scheduler.is_finished()
