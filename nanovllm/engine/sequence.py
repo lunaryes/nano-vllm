@@ -29,6 +29,10 @@ class Sequence:
         self.temperature = sampling_params.temperature
         self.max_tokens = sampling_params.max_tokens
         self.ignore_eos = sampling_params.ignore_eos
+        # Test-only: a fixed continuation replayed instead of sampling, so the
+        # BF16 and FP8 arms run byte-identical token streams. Never set in
+        # production; quality must not be judged on runs that use it.
+        self.forced_tokens = None
 
     def __len__(self):
         return self.num_tokens
@@ -63,6 +67,12 @@ class Sequence:
     def block(self, i):
         assert 0 <= i < self.num_blocks
         return self.token_ids[i*self.block_size: (i+1)*self.block_size]
+
+    def forced_next(self, sampled: int) -> int:
+        if self.forced_tokens is None:
+            return sampled
+        index = self.num_completion_tokens
+        return self.forced_tokens[index] if index < len(self.forced_tokens) else sampled
 
     def append_token(self, token_id: int):
         self.token_ids.append(token_id)

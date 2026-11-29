@@ -13,14 +13,18 @@ class Config:
     tensor_parallel_size: int = 1
     enforce_eager: bool = False
     fp8_decode_backend: str = "triton"
+    # "fp8" (E4M3 + scales) or "bf16" (true two-byte cache, no scales).
+    kv_cache_dtype: str = "fp8"
     hf_config: AutoConfig | None = None
     eos: int = -1
     kvcache_block_size: int = 256
     num_kvcache_blocks: int = -1
 
     def __post_init__(self):
-        if self.fp8_decode_backend not in ("triton", "flash"):
-            raise ValueError("fp8_decode_backend must be triton or flash")
+        if self.fp8_decode_backend not in ("triton", "flash", "flash_async"):
+            raise ValueError("fp8_decode_backend must be triton, flash or flash_async")
+        if self.kv_cache_dtype not in ("fp8", "bf16"):
+            raise ValueError("kv_cache_dtype must be fp8 or bf16")
         assert os.path.isdir(self.model)
         assert self.kvcache_block_size % 256 == 0
         assert 1 <= self.tensor_parallel_size <= 8
