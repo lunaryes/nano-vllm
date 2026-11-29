@@ -16,8 +16,13 @@ class Config:
     eos: int = -1
     kvcache_block_size: int = 256
     num_kvcache_blocks: int = -1
+    max_num_prefill_tokens: int | None = None
 
     def __post_init__(self):
+        if self.max_num_prefill_tokens is not None and (
+            type(self.max_num_prefill_tokens) is not int or self.max_num_prefill_tokens <= 0
+        ):
+            raise ValueError("max_num_prefill_tokens must be a positive integer or None")
         assert os.path.isdir(self.model)
         assert self.kvcache_block_size % 256 == 0
         assert 1 <= self.tensor_parallel_size <= 8

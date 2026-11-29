@@ -47,9 +47,10 @@ def api(monkeypatch):
     sampling, sequence, _, scheduler = modules
     monkeypatch.setattr(sequence.Sequence, "block_size", 4)
 
-    def make_scheduler(tokens=8, seqs=8, blocks=32):
+    def make_scheduler(tokens=8, seqs=8, blocks=32, prefill_tokens=None):
         return scheduler.Scheduler(SimpleNamespace(
             max_num_batched_tokens=tokens, max_num_seqs=seqs,
+            max_num_prefill_tokens=prefill_tokens,
             eos=99, kvcache_block_size=4, num_kvcache_blocks=blocks,
         ))
 
@@ -382,11 +383,12 @@ def test_graph_capture_covers_configured_batch_sizes(max_bs):
 
 
 @pytest.mark.parametrize("seed", range(10))
-def test_mixed_workload_completes_under_cache_pressure(api, seed):
+@pytest.mark.parametrize("prefill_tokens", [None, 2])
+def test_mixed_workload_completes_under_cache_pressure(api, seed, prefill_tokens):
     import random
 
     rng = random.Random(seed)
-    sched = api.scheduler(tokens=5, seqs=3, blocks=7)
+    sched = api.scheduler(tokens=5, seqs=3, blocks=7, prefill_tokens=prefill_tokens)
     seqs = [api.seq([rng.randrange(20) for _ in range(rng.randint(1, 10))],
                     max_tokens=rng.randint(1, 6)) for _ in range(20)]
     for seq in seqs:
@@ -402,6 +404,8 @@ def test_mixed_workload_completes_under_cache_pressure(api, seed):
             assert batch
             assert len({seq.is_prefill for seq in batch}) == 1
             phase_types.append(batch[0].is_prefill)
+            if batch[0].is_prefill and prefill_tokens is not None:
+                assert sum(seq.num_scheduled_tokens for seq in batch) <= prefill_tokens
             round_tokens += sum(seq.num_scheduled_tokens for seq in batch)
             round_seqs += len(batch)
             assert not seen.intersection(seq.seq_id for seq in batch)
@@ -421,3 +425,72 @@ def test_mixed_workload_completes_under_cache_pressure(api, seed):
     assert saw_decode and saw_prefill
     assert all(seq.num_completion_tokens == seq.max_tokens for seq in seqs)
     assert len(sched.block_manager.free_block_ids) == 7
+
+
+@pytest.mark.parametrize("cap,budget,expected", [(None, 7, 6), (2, 7, 2), (20, 4, 3)])
+def test_prefill_cap_respects_remaining_round_budget(api, cap, budget, expected):
+    sched = api.scheduler(tokens=budget, prefill_tokens=cap)
+    decode = api.running(sched, api.seq([1, 2]), cached=1, decode=True)
+    prefill = api.running(sched, api.seq(list(range(10))))
+    phases = sched.schedule()
+    assert (batch := next(phases)) == [decode]
+    api.finish(sched, batch)
+    assert (batch := next(phases)) == [prefill]
+    assert prefill.num_scheduled_tokens == expected
+    api.finish(sched, batch)
+    assert list(phases) == []
+
+
+def test_prefill_cap_is_shared_by_running_and_new_requests(api):
+    sched = api.scheduler(tokens=8, prefill_tokens=3)
+    running = api.running(sched, api.seq([1, 2, 3]), cached=1)
+    waiting = api.seq([4, 5, 6, 7, 8])
+    sched.add(waiting)
+    batch = next(sched.schedule())
+    assert batch == [running, waiting]
+    assert [seq.num_scheduled_tokens for seq in batch] == [2, 1]
+    api.finish(sched, batch)
+    assert not running.is_prefill and waiting.is_prefill
+
+
+def test_prefill_cap_applies_without_decode_and_completes_tail(api):
+    sched = api.scheduler(tokens=8, prefill_tokens=2)
+    seq = api.seq([1, 2, 3, 4, 5], max_tokens=1)
+    sched.add(seq)
+    for expected in (2, 2, 1):
+        phases = sched.schedule()
+        assert (batch := next(phases)) == [seq]
+        assert seq.is_prefill and seq.num_scheduled_tokens == expected
+        api.finish(sched, batch)
+        assert list(phases) == []
+    assert seq.is_finished and seq.num_completion_tokens == 1
+
+
+def test_prefill_cap_does_not_limit_decode(api):
+    sched = api.scheduler(tokens=8, prefill_tokens=1)
+    decodes = [api.running(sched, api.seq([i, 10]), cached=1, decode=True) for i in range(3)]
+    prefill = api.seq([20, 21, 22])
+    sched.add(prefill)
+    phases = sched.schedule()
+    assert (batch := next(phases)) == decodes
+    api.finish(sched, batch)
+    assert next(phases) == [prefill]
+    assert prefill.num_scheduled_tokens == 1
+
+
+@pytest.mark.parametrize("cap", [None, 1, 512, 32768, 0, -1, 1.5, True, "512"])
+def test_config_prefill_cap_validation(monkeypatch, tmp_path, cap):
+    transformers = ModuleType("transformers")
+    transformers.AutoConfig = SimpleNamespace(from_pretrained=lambda path: SimpleNamespace(max_position_embeddings=4096))
+    monkeypatch.setitem(sys.modules, "transformers", transformers)
+    name = "_prefill_config_test"
+    spec = importlib.util.spec_from_file_location(name, ROOT / "nanovllm/config.py")
+    module = importlib.util.module_from_spec(spec)
+    monkeypatch.setitem(sys.modules, name, module)
+    spec.loader.exec_module(module)
+    if cap is None or (type(cap) is int and cap > 0):
+        config = module.Config(str(tmp_path), max_num_prefill_tokens=cap)
+        assert config.max_num_prefill_tokens == cap
+    else:
+        with pytest.raises(ValueError, match="max_num_prefill_tokens"):
+            module.Config(str(tmp_path), max_num_prefill_tokens=cap)

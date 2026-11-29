@@ -11,6 +11,7 @@ class Scheduler:
     def __init__(self, config: Config):
         self.max_num_seqs = config.max_num_seqs
         self.max_num_batched_tokens = config.max_num_batched_tokens
+        self.max_num_prefill_tokens = config.max_num_prefill_tokens
         self.eos = config.eos
         self.block_size = config.kvcache_block_size
         self.block_manager = BlockManager(config.num_kvcache_blocks, config.kvcache_block_size)
@@ -74,6 +75,8 @@ class Scheduler:
         return scheduled_seqs
 
     def _schedule_prefill(self, token_budget: int, seq_budget: int) -> list[Sequence]:
+        if self.max_num_prefill_tokens is not None:
+            token_budget = min(token_budget, self.max_num_prefill_tokens)
         scheduled_seqs = []
         for seq in self.running:
             if len(scheduled_seqs) >= seq_budget or token_budget <= 0:
