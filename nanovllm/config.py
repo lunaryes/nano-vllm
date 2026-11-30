@@ -19,6 +19,10 @@ class Config:
     eos: int = -1
     kvcache_block_size: int = 256
     num_kvcache_blocks: int = -1
+    # Experiment-only knob: clamp the memory-derived block count so two
+    # backends can be compared at the same *token capacity*. 0 means "use all
+    # the blocks the allocator can find".
+    kvcache_block_cap: int = 0
 
     def __post_init__(self):
         if self.fp8_decode_backend not in ("triton", "flash", "flash_async"):

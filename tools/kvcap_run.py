@@ -71,6 +71,9 @@ def main():
     parser.add_argument('--budget', type=int, default=16384)
     parser.add_argument('--max-num-seqs', type=int, default=64)
     parser.add_argument('--util', type=float, default=0.9)
+    parser.add_argument('--block-cap', type=int, default=0,
+                        help='clamp the KV block count (0 = uncapped); used to '
+                             'compare backends at equal token capacity')
     parser.add_argument('--eager', action='store_true')
     parser.add_argument('--sampling', choices=['forced', 'normal'], default='forced')
     parser.add_argument('--repeat', type=int, default=0)
@@ -82,6 +85,7 @@ def main():
     row = dict(tag=args.tag, backend=args.backend, length=args.length,
                concurrency=args.concurrency, repeat=args.repeat,
                sampling=args.sampling, enforce_eager=args.eager,
+               block_cap=args.block_cap,
                max_tokens=args.max_tokens, status='started')
     started = time.perf_counter()
 
@@ -94,6 +98,7 @@ def main():
                   max_num_batched_tokens=args.budget,
                   max_num_seqs=args.max_num_seqs,
                   gpu_memory_utilization=args.util,
+                  kvcache_block_cap=args.block_cap,
                   enforce_eager=args.eager)
     if args.backend == 'fp8':
         # Same patched extension for both arms; only cache dtype differs.

@@ -134,6 +134,11 @@ class ModelRunner:
             block_bytes = 2 * hf_config.num_hidden_layers * self.block_size * num_kv_heads * head_dim * 1 # 量化为fp8
             block_bytes += hf_config.num_hidden_layers * self.block_size * num_kv_heads* 4 # V的scale进行存储
         config.num_kvcache_blocks = int(total * config.gpu_memory_utilization - used - peak + current) // block_bytes
+        if config.kvcache_block_cap > 0:
+            # Capacity-controlled experiment: the clamp only ever removes
+            # blocks, so a backend that is already smaller than the cap is
+            # unaffected and the cap cannot mask a real capacity difference.
+            config.num_kvcache_blocks = min(config.num_kvcache_blocks, config.kvcache_block_cap)
         assert config.num_kvcache_blocks > 0
         self.kv_cache = torch.empty(2, hf_config.num_hidden_layers, config.num_kvcache_blocks, self.block_size, num_kv_heads, head_dim,dtype=cache_dtype)
         self.v_scale = torch.tensor([])
@@ -161,6 +166,7 @@ class ModelRunner:
             kv_cache_dtype=config.kv_cache_dtype, model_dtype=str(hf_config.dtype),
             decode_backend=config.fp8_decode_backend,
             num_kvcache_blocks=config.num_kvcache_blocks,
+            block_cap=config.kvcache_block_cap,
             block_size=self.block_size,
             block_bytes=cache_bytes // max(config.num_kvcache_blocks, 1),
             cacheable_tokens=config.num_kvcache_blocks * self.block_size,
