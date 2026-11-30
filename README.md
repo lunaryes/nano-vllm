@@ -10,6 +10,8 @@
 
 A lightweight vLLM implementation built from scratch.
 
+FP8 KV Cache: [Qwen3-1.7B 实验报告](docs/fp8_kv_cache_report.md) · [复现脚本](tools/README.md) · [CUDA构建](cuda/README.md)
+
 ## Key Features
 
 * 🚀 **Fast offline inference** - Comparable inference speeds to vLLM

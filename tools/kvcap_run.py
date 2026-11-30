@@ -62,7 +62,7 @@ def percentiles(values, points):
 
 def main():
     parser = argparse.ArgumentParser()
-    parser.add_argument('--model', default='/home/ll/huggingface/Qwen3-0.6B')
+    parser.add_argument('--model', required=True)
     parser.add_argument('--backend', choices=['bf16', 'fp8'], required=True)
     parser.add_argument('--length', type=int, required=True)
     parser.add_argument('--concurrency', type=int, required=True)
@@ -82,7 +82,7 @@ def main():
     parser.add_argument('--out', required=True)
     args = parser.parse_args()
 
-    row = dict(tag=args.tag, backend=args.backend, length=args.length,
+    row = dict(model=args.model, tag=args.tag, backend=args.backend, length=args.length,
                concurrency=args.concurrency, repeat=args.repeat,
                sampling=args.sampling, enforce_eager=args.eager,
                block_cap=args.block_cap,
@@ -166,6 +166,8 @@ def main():
 
     dataset = json.loads(pathlib.Path(args.dataset).read_text())
     pool = dataset['pool'][str(args.length)]
+    if args.sampling == 'forced' and any(len(item['forced']) < args.max_tokens for item in pool):
+        raise ValueError('dataset forced continuation is shorter than --max-tokens')
     if args.concurrency > len(pool):
         row.update(status='skipped', error=f'pool has {len(pool)} requests, '
                                            f'need {args.concurrency}')

@@ -21,11 +21,13 @@ TEXT_SOURCES = [
 ]
 
 
-def load_stream():
+def load_stream(sources=None):
     paths = list(TEXT_SOURCES)
     paths += sorted(glob.glob('/usr/lib/python3.12/*.py'))
     paths += sorted(glob.glob('/usr/lib/python3.12/*/*.py'))
     paths += sorted(glob.glob('/home/ll/.vscode-server/extensions/*/*.md'))[:20]
+    if sources:
+        paths = sources
     chunks, used = [], []
     for path in paths:
         try:
@@ -49,16 +51,17 @@ def pages_unique(ids, page, seen):
 
 def main():
     parser = argparse.ArgumentParser()
-    parser.add_argument('--model', default='/home/ll/huggingface/Qwen3-0.6B')
+    parser.add_argument('--model', required=True)
     parser.add_argument('--lengths', default='4096,8192')
     parser.add_argument('--per-length', type=int, default=32)
     parser.add_argument('--output-tokens', type=int, default=128)
     parser.add_argument('--page', type=int, default=256)
     parser.add_argument('--out', default='experiments/results/kvcap_dataset.json')
+    parser.add_argument('--text-source', action='append', help='UTF-8 corpus file; repeat for multiple files')
     args = parser.parse_args()
 
     tokenizer = AutoTokenizer.from_pretrained(args.model, use_fast=True)
-    text, used = load_stream()
+    text, used = load_stream(args.text_source)
     stream = []
     for chunk in text.split('\n\n'):
         if not chunk.strip():
