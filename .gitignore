@@ -215,3 +215,6 @@ experiments/*_pool.json
 # Local historical experiments and generated measurements
 /experiments/
 /third_party/flash-attention/
+
+# Personal WorkBuddy memory (keep on disk, never track)
+/.workbuddy/memory/
