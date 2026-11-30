@@ -21,6 +21,7 @@ def run_one(backend, length, concurrency, repeat, args):
     out = ROOT / args.outdir / f'{stem}.json'
     out.parent.mkdir(parents=True, exist_ok=True)
     command = [sys.executable, str(ROOT / 'tools/kvcap_run.py'),
+               '--model', args.model,
                '--backend', backend, '--length', str(length),
                '--concurrency', str(concurrency), '--repeat', str(repeat),
                '--dataset', args.dataset, '--out', str(out),
@@ -64,6 +65,7 @@ def run_one(backend, length, concurrency, repeat, args):
 def main():
     parser = argparse.ArgumentParser()
     parser.add_argument('--backends', default='bf16,fp8')
+    parser.add_argument('--model', default='/home/ll/huggingface/Qwen3-0.6B')
     parser.add_argument('--lengths', default='4096,8192')
     parser.add_argument('--concurrency', default='1,2,4,8,16')
     parser.add_argument('--repeats', type=int, default=3)
