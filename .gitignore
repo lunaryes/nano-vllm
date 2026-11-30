@@ -205,3 +205,13 @@ experiments/scratch/
 # 采样用文本池，可重新生成
 experiments/*_pool.json
 
+
+/third_party/flash_attn-*/
+
+/third_party/flash_attn-*.tar.gz
+
+/third_party/fa_async_validation/
+
+# Local historical experiments and generated measurements
+/experiments/
+/third_party/flash-attention/
